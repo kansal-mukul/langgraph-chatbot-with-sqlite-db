@@ -1,6 +1,7 @@
 .env
 __pycache__/
 .langgraph_api/
+database/users.db
 database/*.db-shm
 database/*.db-wal
 database/*.db-journal

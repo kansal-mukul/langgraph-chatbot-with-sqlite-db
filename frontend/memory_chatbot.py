@@ -5,30 +5,27 @@ Short-term memory:
     Remembers the current chat using thread_id.
 
 Long-term memory:
-    Remembers important user facts across chats using user_id.
+    Saves durable user facts across chats in database/users.db.
 
 LLM:
     Groq Qwen model.
-
-Embeddings:
-    Local HuggingFace embeddings.
-    No OpenAI API key is required.
 
 Run:
     streamlit run memory_chatbot.py
 """
 
 import os
+import sqlite3
 import uuid
+from pathlib import Path
 
 import streamlit as st
 from dotenv import load_dotenv
 
+from langchain.agents import create_agent
 from langchain_groq import ChatGroq
-from langchain_huggingface import HuggingFaceEmbeddings
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.prebuilt import create_react_agent
-from langgraph.store.memory import InMemoryStore
+from langgraph.store.sqlite import SqliteStore
 from langmem import (
     create_manage_memory_tool,
     create_search_memory_tool,
@@ -50,7 +47,7 @@ st.set_page_config(
 st.title("🧠 Memory Chatbot")
 st.caption(
     "Short-term memory remembers this chat. "
-    "Long-term memory remembers you across chats."
+    "Your name is remembered across chats."
 )
 
 
@@ -70,36 +67,35 @@ if not os.getenv("GROQ_API_KEY"):
 # Memory stores
 # ----------------------------
 
-# Short-term memory:
-# Saves conversation state for the current thread.
-checkpointer = MemorySaver()
-
-# Local embeddings:
-# No OpenAI API key required.
-embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/all-MiniLM-L6-v2"
-)
-
-# Long-term memory:
-# Saves user-specific memories across chats.
-store = InMemoryStore(
-    index={
-        "dims": 384,
-        "embed": embeddings,
-    }
-)
+# Preserve the checkpointer and SQLite store across Streamlit reruns.
+@st.cache_resource
+def get_memory_resources() -> tuple[MemorySaver, SqliteStore]:
+    checkpointer = MemorySaver()
+    database_path = Path(__file__).resolve().parents[1] / "database" / "users.db"
+    connection = sqlite3.connect(
+        database_path,
+        check_same_thread=False,
+        isolation_level=None,
+    )
+    store = SqliteStore(connection)
+    store.setup()
+    return checkpointer, store
 
 
-# ----------------------------
-# Memory tools
-# ----------------------------
+checkpointer, store = get_memory_resources()
 
 manage_memory = create_manage_memory_tool(
-    namespace=("memories", "{user_id}")
+    namespace=("memories", "{user_id}"),
+    instructions=(
+        "Save durable facts the user shares, especially their name. "
+        "Update an existing memory when the user corrects a fact."
+    ),
+    store=store,
 )
 
 search_memory = create_search_memory_tool(
-    namespace=("memories", "{user_id}")
+    namespace=("memories", "{user_id}"),
+    store=store,
 )
 
 
@@ -120,23 +116,15 @@ llm = ChatGroq(
 # Chatbot agent
 # ----------------------------
 
-agent = create_react_agent(
+agent = create_agent(
     model=llm,
-    tools=[
-        manage_memory,
-        search_memory,
-    ],
-    prompt=(
+    tools=[manage_memory, search_memory],
+    system_prompt=(
         "You are a helpful personal AI assistant.\n\n"
-        "Use search_memory when past user information can help you answer.\n"
-        "Use manage_memory to save durable user facts or preferences.\n\n"
-        "Save only durable information, such as:\n"
-        "- Name\n"
-        "- Location\n"
-        "- Learning goals\n"
-        "- Skills\n"
-        "- Preferences\n\n"
-        "Do not save temporary questions or ordinary conversation.\n"
+        "When the user shares their name or asks you to remember a durable fact, "
+        "save it with manage_memory before replying.\n"
+        "Use search_memory before answering questions about what you remember "
+        "from previous conversations.\n"
         "Keep answers short and helpful."
     ),
     checkpointer=checkpointer,
